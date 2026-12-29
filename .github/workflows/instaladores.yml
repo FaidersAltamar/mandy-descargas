@@ -273,6 +273,8 @@ jobs:
             *) mac='La primera vez Mac avisa. Ábrelo desde **Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente**.' ;;
           esac
           rm dist/firma-mac-*.txt
+          # Lo que Mandy pregunta para saber si hay otra (src/main/updates.ts), con la forma de la API de GitHub.
+          printf '[{"tag_name":"v%s","name":"Mandy %s","html_url":"https://github.com/%s/releases/tag/v%s"}]\n' "$VERSION" "$VERSION" "$GITHUB_REPOSITORY" "$VERSION" > dist/version.json
           (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
           link() { echo "[\`$1\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$1)"; }
           # Las novedades de esta versión, sin su título.
