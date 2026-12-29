@@ -157,6 +157,11 @@ jobs:
           app="$RUNNER_TEMP/Mandy.app"
           ditto "$mount/Mandy.app" "$app"
           hdiutil detach "$mount" > /dev/null || hdiutil detach -force "$mount" > /dev/null
+          # La ventana del instalador, como la ve quien lo abre. Es solo para mirarla: si no se puede, se sigue.
+          if volume="$(hdiutil attach -readonly -noautoopen "$dmg" | grep -o '/Volumes/.*')"; then
+            open "$volume" && sleep 8 && screencapture -x captura-instalador-${{ matrix.arch }}.png || true
+            hdiutil detach -force "$volume" > /dev/null || true
+          fi
           codesign --verify --deep --strict --verbose=2 "$app"
           info="$(codesign --display --verbose=4 "$app" 2>&1)"
           grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|Signature)=' <<< "$info"
