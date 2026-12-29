@@ -1,0 +1,302 @@
+name: Instaladores
+
+# Los instaladores de Mandy para Mac, Windows y Linux, cada uno compilado, instalado y abierto en una máquina de su
+# sistema. Está aquí y no junto al código porque este repositorio es público: GitHub no cobra los minutos, y las firmas
+# del entorno funcionan. El código (mandy-browser, que puede ser privado) se lee con una llave que solo sabe leerlo.
+#
+# Para sacar una versión: en mandy-browser, `pnpm release:prep X.Y.Z` y las novedades en RELEASE_NOTES.md; súbelo, y
+# aquí Run workflow con "publicar" marcado.
+# Sin marcarlo, los archivos quedan solo en la ejecución (Artifacts).
+#
+# Firmas (secretos del entorno `release`):
+# - Mac: con MAC_CSC_LINK se firma con el Developer ID. Se notariza si Apple lo acepta; si no (un acuerdo sin aceptar,
+#   por ejemplo), sale firmado sin notarizar, con un aviso. No hay que tocar nada cuando Apple vuelva a aceptar.
+# - Windows: sin certificado, así que Windows avisa la primera vez.
+# - Actualizaciones: CHORD_UPDATE_SIGNING_KEY firma los manifiestos (src/main/update-key.ts tiene la otra mitad).
+# - MANDY_SOURCE_KEY: la llave de solo lectura del código.
+on:
+  workflow_dispatch:
+    inputs:
+      plataforma:
+        description: Qué compilar (para publicar, todas)
+        type: choice
+        default: todas
+        options: [todas, mac, win, linux]
+      publicar:
+        description: Publicar la versión en Releases
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instaladores
+  cancel-in-progress: false
+
+env:
+  CODIGO: FaidersAltamar/mandy-browser
+
+jobs:
+  plan:
+    name: Qué se compila
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      version: ${{ steps.plan.outputs.version }}
+      # Todas las máquinas compilan el mismo, aunque entre tanto suba otro.
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CODIGO }}
+          ref: ${{ needs.plan.outputs.commit || 'main' }}
+          ssh-key: ${{ secrets.MANDY_SOURCE_KEY }}
+          persist-credentials: false
+      - id: plan
+        env:
+          PLATAFORMA: ${{ inputs.plataforma }}
+          PUBLICAR: ${{ inputs.publicar }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(node -p "require('./apps/desktop/package.json').version")"
+          if [ "$PUBLICAR" = true ]; then
+            if [ "$PLATAFORMA" != todas ]; then echo "::error::Para publicar hay que compilar todas"; exit 1; fi
+            if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              echo "::error::La versión $version ya está publicada: sube \"version\" en apps/desktop/package.json"
+              exit 1
+            fi
+          fi
+          node scripts/release-prep.mjs --check "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          node - <<'EOF'
+          const all = [
+            { name: 'Mac Apple', os: 'macos-26', platform: 'mac', arch: 'arm64' },
+            { name: 'Mac Intel', os: 'macos-15-intel', platform: 'mac', arch: 'x64' },
+            { name: 'Windows x64', os: 'windows-latest', platform: 'win', arch: 'x64' },
+            { name: 'Windows ARM', os: 'windows-11-arm', platform: 'win', arch: 'arm64' },
+            { name: 'Linux x64', os: 'ubuntu-24.04', platform: 'linux', arch: 'x64' },
+            { name: 'Linux ARM', os: 'ubuntu-24.04-arm', platform: 'linux', arch: 'arm64' },
+          ];
+          const pick = process.env.PLATAFORMA || 'todas';
+          const include = all.filter((b) => pick === 'todas' || b.platform === pick);
+          require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include })}\n`);
+          EOF
+
+  instalador:
+    name: ${{ matrix.name }}
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    environment: release
+    # Notarizar espera a Apple: minutos casi siempre, a veces mucho más.
+    timeout-minutes: ${{ matrix.platform == 'mac' && 90 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CODIGO }}
+          ref: ${{ needs.plan.outputs.commit || 'main' }}
+          ssh-key: ${{ secrets.MANDY_SOURCE_KEY }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          # Sin caché: lo que va firmado se instala solo desde el lockfile.
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+
+      - name: Compilar (Windows y Linux)
+        if: matrix.platform != 'mac'
+        run: pnpm --filter @chord/desktop package --${{ matrix.platform }} --${{ matrix.arch }}
+
+      - name: Compilar y firmar (Mac)
+        if: matrix.platform == 'mac'
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          firma=ninguna
+          if [ -n "$CSC_LINK" ]; then
+            export CHORD_SIGNING=developer-id
+            if answer="$(xcrun notarytool history --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" 2>&1)"; then
+              firma=notarizada
+            else
+              firma=firmada
+              export CHORD_NOTARIZE=no
+              echo "::warning title=Sin notarizar::Apple no notariza ahora: $(tail -n 1 <<< "$answer")"
+            fi
+          else
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          fi
+          echo "FIRMA=$firma" >> "$GITHUB_ENV"
+          pnpm --filter @chord/desktop package --mac --${{ matrix.arch }}
+          echo "$firma" > "apps/desktop/release/firma-mac-${{ matrix.arch }}.txt"
+
+      # Las dos arquitecturas llaman igual a su manifiesto (src/main/update-signing.ts).
+      - name: Nombrar el manifiesto (Mac y Windows)
+        if: matrix.platform != 'linux'
+        shell: bash
+        run: mv apps/desktop/release/latest${{ matrix.platform == 'mac' && '-mac' || '' }}.yml "apps/desktop/release/latest-${{ matrix.platform }}-${{ matrix.arch }}.yml"
+
+      - name: Instalar y abrir (Mac)
+        if: matrix.platform == 'mac'
+        run: |
+          dmg="$(ls apps/desktop/release/*.dmg)"
+          hdiutil verify -quiet "$dmg"
+          mount="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mount" "$dmg" > /dev/null
+          app="$RUNNER_TEMP/Mandy.app"
+          ditto "$mount/Mandy.app" "$app"
+          hdiutil detach "$mount" > /dev/null || hdiutil detach -force "$mount" > /dev/null
+          codesign --verify --deep --strict --verbose=2 "$app"
+          info="$(codesign --display --verbose=4 "$app" 2>&1)"
+          grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp|Signature)=' <<< "$info"
+          if [ "$FIRMA" != ninguna ]; then grep -q '^Authority=Developer ID Application: ' <<< "$info"; fi
+          if [ "$FIRMA" = notarizada ]; then
+            spctl --assess --type execute -vv "$app"
+            xcrun stapler validate "$app"
+          fi
+          node scripts/ci/smoke-instalador.mjs "$app/Contents/MacOS/Mandy" captura-mac-${{ matrix.arch }}.png
+          pnpm --filter @chord/desktop exec node scripts/check-fuses.mjs "$app"
+
+      - name: Instalar y abrir (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem apps/desktop/release -Filter '*-setup.exe' | Select-Object -First 1
+          $setup = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "El instalador terminó con $($setup.ExitCode)" }
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter Mandy.exe | Select-Object -First 1
+          if (-not $exe) { throw 'Mandy.exe no quedó instalado' }
+          "Instalado en $($exe.DirectoryName)"
+          if (-not (Test-Path (Join-Path $exe.DirectoryName 'resources\window-owner.exe'))) { throw 'Falta window-owner.exe' }
+          node scripts/ci/smoke-instalador.mjs $exe.FullName captura-win-${{ matrix.arch }}.png
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm --filter '@chord/desktop' exec node scripts/check-fuses.mjs $exe.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Instalar y abrir (Linux)
+        if: matrix.platform == 'linux'
+        timeout-minutes: 20
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo -E apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo -E apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends xvfb ./apps/desktop/release/*.deb
+          echo "== .deb"
+          xvfb-run -a node scripts/ci/smoke-instalador.mjs /opt/Mandy/mandy captura-linux-${{ matrix.arch }}.png
+          pnpm --filter @chord/desktop exec node scripts/check-fuses.mjs /opt/Mandy/mandy
+          echo "== AppImage"
+          chmod +x apps/desktop/release/*.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 xvfb-run -a node scripts/ci/smoke-instalador.mjs "$(ls "$PWD"/apps/desktop/release/*.AppImage)" captura-linux-${{ matrix.arch }}-appimage.png
+          echo "== .rpm, instalado en Fedora"
+          docker run --rm -v "$PWD/apps/desktop/release:/r:ro" registry.fedoraproject.org/fedora:43 bash -euc '
+            dnf -y -q install --setopt=install_weak_deps=False /r/*.rpm
+            if ldd /opt/Mandy/mandy | grep "not found"; then exit 1; fi
+            rpm -V mandy
+            rpm -q mandy'
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mandy-${{ matrix.platform }}-${{ matrix.arch }}
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*-setup.exe
+            apps/desktop/release/*-setup.exe.blockmap
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.deb
+            apps/desktop/release/*.rpm
+            apps/desktop/release/latest-win-*.yml
+            apps/desktop/release/latest-mac-*.yml
+            apps/desktop/release/latest-linux*.yml
+            apps/desktop/release/firma-mac-*.txt
+
+      - name: Guardar las capturas
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: capturas-${{ matrix.platform }}-${{ matrix.arch }}
+          if-no-files-found: ignore
+          path: captura-*.png
+
+  publicar:
+    name: Publicar en Releases
+    if: inputs.publicar
+    needs: [plan, instalador]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.CODIGO }}
+          ref: ${{ needs.plan.outputs.commit || 'main' }}
+          ssh-key: ${{ secrets.MANDY_SOURCE_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mandy-*
+          path: dist
+          merge-multiple: true
+
+      # Las copias instaladas solo instalan una actualización con esta firma.
+      - name: Firmar los manifiestos
+        env:
+          CHORD_UPDATE_SIGNING_KEY: ${{ secrets.CHORD_UPDATE_SIGNING_KEY }}
+        run: node apps/desktop/scripts/sign-update-manifests.mjs dist
+
+      # Primero en borrador: nadie la ve hasta que están todos los archivos.
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          case "$(cat dist/firma-mac-*.txt | sort -u)" in
+            notarizada) mac='Firmado y notarizado por Apple: abre sin avisos.' ;;
+            *) mac='La primera vez Mac avisa. Ábrelo desde **Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente**.' ;;
+          esac
+          rm dist/firma-mac-*.txt
+          (cd dist && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          link() { echo "[\`$1\`](https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$1)"; }
+          # Las novedades de esta versión, sin su título.
+          novedades="$(awk -v v="## $VERSION " 'index($0, "## ") == 1 { on = index($0, v) == 1; next } on' RELEASE_NOTES.md)"
+          cat > notas.md <<EOF
+          $novedades
+
+          | Tu equipo | Descarga |
+          |---|---|
+          | Mac con chip Apple (M1 en adelante) | $(link "Mandy-$VERSION-mac-arm64.dmg") |
+          | Mac con Intel | $(link "Mandy-$VERSION-mac-x64.dmg") |
+          | Windows 10 y 11 | $(link "Mandy-$VERSION-win-x64-setup.exe") |
+          | Windows con chip ARM | $(link "Mandy-$VERSION-win-arm64-setup.exe") |
+          | Ubuntu, Debian | $(link "Mandy-$VERSION-linux-amd64.deb") · ARM: $(link "Mandy-$VERSION-linux-arm64.deb") |
+          | Fedora, Red Hat | $(link "Mandy-$VERSION-linux-x86_64.rpm") · ARM: $(link "Mandy-$VERSION-linux-aarch64.rpm") |
+          | Otros Linux | $(link "Mandy-$VERSION-linux-x86_64.AppImage") · ARM: $(link "Mandy-$VERSION-linux-arm64.AppImage") |
+
+          **Mac.** $mac
+
+          **Windows.** Si sale *Windows protegió su PC*: **Más información → Ejecutar de todas formas**.
+
+          **Linux.** En Ubuntu usa el \`.deb\`: el AppImage abre allí sin el aislamiento de seguridad del navegador.
+          EOF
+          for m in latest-{win,mac}-{x64,arm64}.yml latest-linux{,-arm64}.yml; do test -f "dist/$m.sig" || { echo "::error::Falta $m firmado"; exit 1; }; done
+          for file in $(grep -o 'releases/download/[^)]*' notas.md | xargs -n1 basename); do test -f "dist/$file" || { echo "::error::Falta $file"; exit 1; }; done
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Mandy $VERSION" --notes-file notas.md
+          gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest

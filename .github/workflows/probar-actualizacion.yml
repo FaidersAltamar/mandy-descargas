@@ -1,0 +1,87 @@
+name: Probar la actualización
+
+# Compila una Mandy con una versión vieja, la instala, y mira que encuentre la última publicada aquí, la descargue, se
+# reinicie y quede en ella. Se lanza a mano, después de publicar. No publica nada.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probar-actualizacion
+  cancel-in-progress: true
+
+jobs:
+  actualizar:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    environment: release
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac Apple, os: macos-26, platform: mac, arch: arm64 }
+          - { name: Mac Intel, os: macos-15-intel, platform: mac, arch: x64 }
+          - { name: Windows x64, os: windows-latest, platform: win, arch: x64 }
+          - { name: Linux x64, os: ubuntu-24.04, platform: linux, arch: x64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: FaidersAltamar/mandy-browser
+          ref: main
+          ssh-key: ${{ secrets.MANDY_SOURCE_KEY }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - name: Envejecer la versión
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sed -i.bak 's/"version": "[^"]*"/"version": "0.1.0"/' apps/desktop/package.json
+          grep '"version"' apps/desktop/package.json
+          echo "ULTIMA=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName | tr -d v)" >> "$GITHUB_ENV"
+
+      - name: Compilar (Windows y Linux)
+        if: matrix.platform != 'mac'
+        run: pnpm --filter @chord/desktop package --${{ matrix.platform }} --${{ matrix.arch }}
+      - name: Compilar y firmar (Mac)
+        if: matrix.platform == 'mac'
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          CHORD_SIGNING: developer-id
+          CHORD_NOTARIZE: 'no'
+        run: pnpm --filter @chord/desktop package --mac --${{ matrix.arch }}
+
+      - name: Actualizar (Mac)
+        if: matrix.platform == 'mac'
+        run: |
+          mkdir -p "$HOME/Applications"
+          ditto -x -k "$(ls apps/desktop/release/*.zip)" "$HOME/Applications"
+          node scripts/ci/probar-actualizacion.mjs "$HOME/Applications/Mandy.app/Contents/MacOS/Mandy" "$ULTIMA"
+      - name: Actualizar (Windows)
+        if: matrix.platform == 'win'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem apps/desktop/release -Filter '*-setup.exe' | Select-Object -First 1
+          Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait
+          $exe = Get-ChildItem "$env:LOCALAPPDATA\Programs" -Recurse -Filter Mandy.exe | Select-Object -First 1
+          node scripts/ci/probar-actualizacion.mjs $exe.FullName $env:ULTIMA
+          exit $LASTEXITCODE
+      - name: Actualizar (AppImage)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get -o DPkg::Lock::Timeout=300 update -qq
+          sudo apt-get -o DPkg::Lock::Timeout=300 install -y -qq --no-install-recommends xvfb libfuse2t64
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir -p "$HOME/apps"
+          cp apps/desktop/release/*.AppImage "$HOME/apps/"
+          chmod +x "$HOME"/apps/*.AppImage
+          xvfb-run -a node scripts/ci/probar-actualizacion.mjs "$(ls "$HOME"/apps/*.AppImage)" "$ULTIMA"
